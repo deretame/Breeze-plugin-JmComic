@@ -49,7 +49,7 @@ import {
   pluginConfig,
   readLoginValues,
 } from "breeze-plugin-kit";
-import { createJmClient } from "./client";
+import { createJmClient, isEndpointHttpFailure } from "./client";
 import { Config } from "./constants";
 import type { EndpointProbe, ImageProbe } from "./endpoint-pool";
 import {
@@ -128,29 +128,77 @@ async function jmRequest(input: RequestPayload): Promise<any> {
     return response.data;
   } catch (err) {
     const failedUrl = String(config.url || "");
+    const failedBase = await findApiBaseForUrl(failedUrl);
     // 坏节点剔除走缓存池: 当前失败 base 出池, 首选顺延, 不再回头
-    if (isNetworkFailure(err)) {
+    if (failedBase && (isNetworkFailure(err) || isEndpointHttpFailure(err))) {
       const pool = await getApiPool();
-      const failed = pool.find((base) => failedUrl.startsWith(base));
-      if (failed && pool.length > 1) {
-        const next = await dropFailedApiBase(failed);
+      if (pool.length > 1) {
+        const next = await dropFailedApiBase(failedBase);
         if (next) {
-          const retryConfig = {
-            ...config,
-            url: failedUrl.replace(failed, next.apiBaseUrl),
-          };
-          try {
-            const response = await jmClient.request(retryConfig);
-            return response.data;
-          } catch (retryErr) {
-            // 重试失败走统一错误处理(缓存/友好错误), 不再递归 failover
-            return handleRequestError(retryErr, retryConfig, cacheEnabled);
-          }
+          return retryWithApiBase(next.apiBaseUrl, config, failedBase, cacheEnabled);
         }
+      }
+    }
+    // 池里只剩一条 404/HTML 线路: 重探 host 配置再试一次, 修旧缓存/init 前写死坏线路
+    if (failedBase && isEndpointHttpFailure(err)) {
+      try {
+        await healEndpointPool();
+        const healedBase = await getApiBaseUrl();
+        if (healedBase && healedBase !== failedBase) {
+          return retryWithApiBase(healedBase, config, failedBase, cacheEnabled);
+        }
+      } catch (healErr) {
+        console.warn("[jm.request] endpoint heal failed", healErr);
       }
     }
     return handleRequestError(err, config, cacheEnabled);
   }
+}
+
+async function findApiBaseForUrl(url: string): Promise<string> {
+  const pool = await getApiPool();
+  const pooled = pool.find((base) => url.startsWith(base));
+  if (pooled) return pooled;
+  const current = await getApiBaseUrl();
+  return current && url.startsWith(current) ? current : "";
+}
+
+function replaceApiBase(url: string, from: string, to: string): string {
+  return from && url.startsWith(from) ? `${to}${url.slice(from.length)}` : url;
+}
+
+async function retryWithApiBase(
+  base: string,
+  config: BuiltRequest["config"],
+  from: string,
+  cacheEnabled: boolean,
+): Promise<any> {
+  const retryConfig = {
+    ...config,
+    url: replaceApiBase(String(config.url || ""), from, base),
+  };
+  try {
+    const response = await jmClient.request(retryConfig);
+    return response.data;
+  } catch (retryErr) {
+    // 重试失败走统一错误处理(缓存/友好错误), 不再递归 failover
+    return handleRequestError(retryErr, retryConfig, cacheEnabled);
+  }
+}
+
+let endpointHealPromise: Promise<void> | null = null;
+
+/** 单飞重探线路: 清缓存 -> 重新拉 host 配置 + 探针, 供 jmRequest 自愈一次. */
+async function healEndpointPool(): Promise<void> {
+  if (!endpointHealPromise) {
+    endpointHealPromise = (async () => {
+      await clearRuntimeEndpointCache();
+      await resolveFastestBases();
+    })().finally(() => {
+      endpointHealPromise = null;
+    });
+  }
+  return endpointHealPromise;
 }
 
 async function handleRequestError(
@@ -976,30 +1024,68 @@ async function fetchHostText(url: string): Promise<HostTextResult> {
   return { url, text: String(response.data ?? "") };
 }
 
-/** host 配置双 URL 并发取, 先到先用, 慢路不阻塞. */
+/** 首个成功的 Promise; 全部失败才 reject (ES2020 无 Promise.any). */
+function firstFulfilled<T>(promises: Promise<T>[]): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let pending = promises.length;
+    let done = false;
+    if (pending === 0) {
+      reject(new Error("no attempts"));
+      return;
+    }
+    for (const promise of promises) {
+      promise.then(
+        (value) => {
+          if (!done) {
+            done = true;
+            resolve(value);
+          }
+        },
+        () => {
+          pending -= 1;
+          if (pending === 0 && !done) {
+            reject(new Error("all attempts failed"));
+          }
+        },
+      );
+    }
+  });
+}
+
+/** host 配置多 URL 并发取, 先到先用, 慢路不阻塞. */
 async function loadHostPool(): Promise<string[]> {
-  const results = await Promise.allSettled(
-    Config.JM_HOST_CONFIG_URLS.map((url) => fetchHostText(url)),
+  const attempts = Config.JM_HOST_CONFIG_URLS.map((url) =>
+    fetchHostText(url).then((result) => {
+      if (!result.text.trim()) {
+        throw new Error(`empty host config: ${url}`);
+      }
+      return result;
+    }),
   );
-  const fulfilled = results.find(
-    (result): result is PromiseFulfilledResult<HostTextResult> =>
-      result.status === "fulfilled" && Boolean(result.value.text.trim()),
-  );
-  if (!fulfilled) {
-    const firstError = results.find(
-      (result): result is PromiseRejectedResult => result.status === "rejected",
-    );
-    throw firstError?.reason ?? new Error("host config urls unavailable");
+  let fulfilled: HostTextResult;
+  try {
+    fulfilled = await firstFulfilled(attempts);
+  } catch {
+    throw new Error("host config urls unavailable");
   }
-  const normalized = fulfilled.value.text.replace(/[^A-Za-z0-9+/=]/g, "");
+  const normalized = fulfilled.text.replace(/[^A-Za-z0-9+/=]/g, "");
   const key = await md5Hex(Config.JM_HOSTCFG_AES_SEED);
   const decrypted = await hostRuntime.crypto.aesEcbPkcs7Decrypt(bytesFromBase64(normalized), key);
   const plain = new TextDecoder("utf-8").decode(decrypted);
-  const parsed = JSON.parse(String(plain || "{}")) as { Server?: unknown };
-  if (!Array.isArray(parsed.Server)) {
-    return [];
-  }
-  return parsed.Server.map((item) => normalizeBaseUrl(item)).filter(Boolean);
+  const parsed = JSON.parse(String(plain || "{}")) as {
+    Server?: unknown;
+    jm3_Server?: unknown;
+  };
+  const servers = Array.isArray(parsed.Server) ? parsed.Server : [];
+  // App 的线路选择器用 jm3_Server, 其中含 Server 未列出的备用线路(如 線路5).
+  const jm3Servers = Array.isArray(parsed.jm3_Server)
+    ? parsed.jm3_Server.map((item) => (Array.isArray(item) ? item[0] : item))
+    : [];
+  return Array.from(
+    new Set(
+      [...servers, ...jm3Servers].map((item) => normalizeBaseUrl(item as string)).filter(Boolean),
+    ),
+  );
 }
 
 /** 全池 setting 探针选线: 返回按 ok < degraded < dead、延迟排序的可用池. */
@@ -1077,7 +1163,7 @@ async function resolveFastestBases() {
     console.warn("[jm.init] load host pool failed", error);
   }
   if (hostPool.length === 0) {
-    hostPool = [Config.JM_FALLBACK_API_BASE];
+    hostPool = [...Config.JM_FALLBACK_API_BASES];
   }
 
   try {

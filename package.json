@@ -1,6 +1,6 @@
 {
   "name": "breeze-plugin-jm-comic",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "packageManager": "pnpm@12.14.0",
   "files": [
@@ -13,6 +13,7 @@
     "format": "oxfmt src test tests build *.ts *.js",
     "format:check": "oxfmt --check src test tests build *.ts *.js",
     "build": "pnpm typecheck && node --import tsx build/generate-version.ts && node --import tsx build/generate-manifest.ts && cross-env NODE_OPTIONS=\"--import tsx\" rspack build && node --import tsx build/generate-brotli.ts",
+    "check:404": "node --import tsx scripts/verify-404-failover.mjs",
     "dev": "pnpm dev:serve",
     "dev:serve": "tsx dev-server.ts"
   },

@@ -76,6 +76,10 @@ export async function probeDomain(
         outcome: { status: "degraded", latencyMs, httpStatus: status },
       };
     }
+    // 路径级 404/410: 域名还在但不提供 API, 不能留在池里当 degraded
+    if (status === 404 || status === 410) {
+      return { baseUrl, outcome: { status: "dead", reason: `http=${status}` } };
+    }
     return {
       baseUrl,
       outcome: { status: "degraded", latencyMs, httpStatus: status },

@@ -3,7 +3,7 @@ import axios from "axios";
 import { buildUnauthorizedError } from "breeze-plugin-kit";
 import { decodeResponsePayload } from "./codec";
 import { Config } from "./constants";
-import { resolveServerMessage } from "./errors";
+import { isHtmlResponse, resolveServerMessage } from "./errors";
 import {
   cacheKeyFromConfig,
   getCachedResponse,
@@ -15,6 +15,21 @@ import type { JmMeta, JmRequestConfig } from "./types";
 import { getHost, md5Hex, nowTs } from "./utils";
 
 const JM_PLUGIN_ID = "bf99008d-010b-4f17-ac7c-61a9b57dc3d9";
+
+type JmEndpointError = Error & {
+  httpStatus?: number;
+  htmlResponse?: boolean;
+};
+
+/** HTTP 层的线路级失败: 404/410 是路径失效, 403/5xx/HTML 是反代/WAF 错误页. */
+export function isEndpointHttpFailure(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const status = Number((err as JmEndpointError).httpStatus || 0);
+  if (status === 403 || status === 404 || status === 410 || status >= 500) {
+    return true;
+  }
+  return (err as JmEndpointError).htmlResponse === true;
+}
 
 export function createJmClient() {
   const client = axios.create({
@@ -37,7 +52,10 @@ export function createJmClient() {
       if (!isLogin && (status === 401 || serverMsg === "請先登入會員")) {
         throw buildUnauthorizedError(JM_PLUGIN_ID, "登录过期，请重新登录");
       }
-      throw new Error(serverMsg);
+      const httpError = new Error(serverMsg) as JmEndpointError;
+      httpError.httpStatus = status;
+      httpError.htmlResponse = isHtmlResponse(decoded);
+      throw httpError;
     }
 
     if (decoded && typeof decoded === "object" && !Array.isArray(decoded) && "code" in decoded) {
