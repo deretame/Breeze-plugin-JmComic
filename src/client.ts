@@ -12,7 +12,7 @@ import {
   setJwtToken,
 } from "./state";
 import type { JmMeta, JmRequestConfig } from "./types";
-import { getHost, md5Hex, nowTs } from "./utils";
+import { md5Hex, nowTs } from "./utils";
 
 const JM_PLUGIN_ID = "bf99008d-010b-4f17-ac7c-61a9b57dc3d9";
 
@@ -114,11 +114,6 @@ export function createJmClient() {
       tokenparam: `${meta.ts},${Config.JM_VERSION}`,
       "user-agent": await getUserAgent(),
     };
-
-    const host = getHost(url);
-    if (host) {
-      authHeaders.Host = host;
-    }
 
     if (!String(url).toLowerCase().includes("/login")) {
       const jwt = await getJwtToken();

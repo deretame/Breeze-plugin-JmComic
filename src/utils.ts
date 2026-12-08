@@ -17,14 +17,6 @@ export async function md5Hex(text: string): Promise<string> {
   return hostRuntime.crypto.md5(text);
 }
 
-export function getHost(url: string): string {
-  try {
-    return new URL(url).host;
-  } catch {
-    return "";
-  }
-}
-
 export function toQueryString(input: Record<string, unknown> | undefined): string {
   if (!input) {
     return "";

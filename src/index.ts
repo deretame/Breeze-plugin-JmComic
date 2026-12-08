@@ -92,11 +92,8 @@ async function fetchImageBytes({
   const targetUrl = url.trim();
   if (!targetUrl) throw new Error("url 不能为空");
 
-  const { host } = new URL(targetUrl);
-
   try {
     const response = await axios.get(targetUrl, {
-      headers: { Host: host },
       timeout: Math.max(0, timeoutMs) || 30000,
       responseType: "arraybuffer",
     });
@@ -110,9 +107,7 @@ async function fetchImageBytes({
     const next = await dropFailedImageBase(failed);
     if (!next) throw err;
     const retryUrl = targetUrl.replace(failed, next.imageBaseUrl);
-    const { host: retryHost } = new URL(retryUrl);
     const response = await axios.get(retryUrl, {
-      headers: { Host: retryHost },
       timeout: Math.max(0, timeoutMs) || 30000,
       responseType: "arraybuffer",
     });
