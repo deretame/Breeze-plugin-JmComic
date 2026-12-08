@@ -12,6 +12,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import { createRequire } from "node:module";
 import { installNodePolyfill } from "breeze-plugin-kit/node";
+import { probeDomain } from "../src/endpoint-pool.ts";
 import { resolveServerMessage } from "../src/errors.ts";
 
 const JM_SECRET = "185Hcomic3PAPP7R";
@@ -68,16 +69,30 @@ const bad = await listen((_req, res) => {
 });
 bad.hits = 0;
 
+// 2xx + code=200 但章节 images 为空的降级线路
+const empty = await listen((req, res) => {
+  empty.hits += 1;
+  const ts =
+    String(req.headers.tokenparam || "").split(",")[0] || String(Math.floor(Date.now() / 1000));
+  res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+  res.end(encodeJmPayload(ts, { id: "1446778", name: "empty chapter", images: [], series: [] }));
+});
+empty.hits = 0;
+
 const good = await listen((req, res) => {
   good.hits += 1;
   const ts =
     String(req.headers.tokenparam || "").split(",")[0] || String(Math.floor(Date.now() / 1000));
+  const url = String(req.url || "");
+  const isSetting = url.startsWith("/setting");
+  const isChapter = url.startsWith("/chapter");
+  const payload = isSetting
+    ? { img_host: imageBase }
+    : isChapter
+      ? { id: "1446778", name: "offline chapter", images: ["00001.jpg", "00002.jpg"], series: [] }
+      : [{ id: "1", name: "offline test comic", author: "tester", image: "" }];
   res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-  res.end(
-    encodeJmPayload(ts, [
-      { id: "1", name: "offline test comic", author: "tester", image: "" },
-    ]),
-  );
+  res.end(encodeJmPayload(ts, payload));
 });
 good.hits = 0;
 
@@ -106,10 +121,31 @@ try {
   assert.equal(second.data.items.length, 1);
   assert.equal(bad.hits, 1, `坏线路不应再被命中, 实际 ${bad.hits}`);
 
+  // 3) 200 + 空 images 也是线路级失败: 换线返回真实章节
+  await seedEndpoints({
+    apiBaseUrl: empty.baseUrl,
+    imageBaseUrl: imageBase,
+    imagePool: [imageBase],
+    hostPool: [empty.baseUrl, good.baseUrl],
+  });
+  empty.hits = 0;
+  good.hits = 0;
+  const chapter = await plugin.getChapter({ comicId: "1446778", chapterId: "1446778" });
+  assert.equal(chapter.data.chapter.pages.length, 2, "空章节响应后应换线拿到图片");
+  assert.equal(empty.hits, 1, `空载荷线路应只被命中 1 次, 实际 ${empty.hits}`);
+  assert.equal(good.hits, 1, `健康线路应被请求 1 次, 实际 ${good.hits}`);
+
+  // 4) 测速层: setting 正常但固定章节 images 为空的线路必须判死, 不能进首选池
+  const emptyProbe = await probeDomain(empty.baseUrl, 1000);
+  assert.equal(emptyProbe.outcome.status, "dead", "空章节线路测速必须判死");
+  const goodProbe = await probeDomain(good.baseUrl, 1000);
+  assert.equal(goodProbe.outcome.status, "ok", "健康线路测速应通过");
+
   console.log(
-    `OK 404 failover: first call 404->health, badHits=${bad.hits}, goodHits=${good.hits}, items=${first.data.items.length}`,
+    `OK endpoint failover: 404 badHits=${bad.hits}, emptyHits=${empty.hits}, pages=${chapter.data.chapter.pages.length}, probe=${emptyProbe.outcome.status}/${goodProbe.outcome.status}`,
   );
 } finally {
   bad.server.close();
+  empty.server.close();
   good.server.close();
 }

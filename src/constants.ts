@@ -17,4 +17,6 @@ export class Config {
     "https://www.cdnutc.me",
   ];
   public static JM_FALLBACK_IMAGE_BASE = "https://cdn-msp3.jmdanjonproxy.vip";
+  /** 测速内容探针固定章节: 单本多卷专辑, 各健康线路都应返回 29 张图. */
+  public static JM_PROBE_CHAPTER_ID = "1446778";
 }

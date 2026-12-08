@@ -19,16 +19,27 @@ const JM_PLUGIN_ID = "bf99008d-010b-4f17-ac7c-61a9b57dc3d9";
 type JmEndpointError = Error & {
   httpStatus?: number;
   htmlResponse?: boolean;
+  invalidPayload?: boolean;
 };
 
-/** HTTP 层的线路级失败: 404/410 是路径失效, 403/5xx/HTML 是反代/WAF 错误页. */
+/** HTTP 层或业务载荷层的线路失败: 404/410 路径失效, 403/5xx/HTML 错误页, 空载荷是降级线路. */
 export function isEndpointHttpFailure(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const status = Number((err as JmEndpointError).httpStatus || 0);
   if (status === 403 || status === 404 || status === 410 || status >= 500) {
     return true;
   }
-  return (err as JmEndpointError).htmlResponse === true;
+  return (
+    (err as JmEndpointError).htmlResponse === true ||
+    (err as JmEndpointError).invalidPayload === true
+  );
+}
+
+/** 2xx + code=200 但业务字段为空: 某条线路的降级响应, 需要换线而不是当成功. */
+export function createInvalidPayloadError(message = "响应内容为空"): Error {
+  const err = new Error(message) as JmEndpointError;
+  err.invalidPayload = true;
+  return err;
 }
 
 export function createJmClient() {
@@ -94,6 +105,8 @@ export function createJmClient() {
     //     decoded,
     //   );
     // }
+
+    console.log(decoded);
 
     response.data = decoded;
     return response;

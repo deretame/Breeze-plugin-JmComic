@@ -5,6 +5,8 @@ import { md5Hex } from "./utils";
 
 /** 测速探针走的真实业务链路: setting API, 与运行时请求头一致. */
 const SETTING_PROBE_PATH = "/setting?app_img_shunt=1";
+/** setting 正常不代表章节内容正常: 有的线路 200+code200 但 images 为空. */
+const CHAPTER_PROBE_PATH = `/chapter?id=${Config.JM_PROBE_CHAPTER_ID}&skip=`;
 
 export const PROBE_TIMEOUT_MS = 5000;
 export const HOSTCFG_TIMEOUT_MS = 5000;
@@ -31,11 +33,43 @@ export function normalizeBaseUrl(url: string): string {
   return `https://${raw}`.replace(/\/+$/g, "");
 }
 
+/** 内容探针: 固定章节必须能解出非空 images, 否则这条线路不能排在第一. */
+async function probeChapterContent(baseUrl: string, timeoutMs: number): Promise<boolean> {
+  const tsSec = String(Math.floor(Date.now() / 1000));
+  const token = await md5Hex(`${tsSec}${Config.JM_SECRET}`);
+  try {
+    const response = await axios.get(`${baseUrl}${CHAPTER_PROBE_PATH}&t=${tsSec}`, {
+      timeout: timeoutMs,
+      responseType: "arraybuffer",
+      validateStatus: () => true,
+      headers: {
+        Tokenparam: `${tsSec},${Config.JM_VERSION}`,
+        Token: token,
+      },
+    });
+    const status = Number(response.status || 0);
+    if (status < 200 || status >= 300) {
+      return false;
+    }
+    const decoded = await decodeResponsePayload(response.data, tsSec);
+    if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
+      return false;
+    }
+    if (!("images" in decoded)) {
+      return false;
+    }
+    const { images } = decoded;
+    return Array.isArray(images) && images.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 对单个域名打 setting 探针.
- * - 2xx (+setting 解包成功) => ok
+ * - 2xx (+setting 解包成功 + 固定章节有图) => ok
  * - 其它 HTTP 状态 => degraded (线路活着但限流/WAF, 降权不断连)
- * - 超时/DNS/连接失败 => dead
+ * - 超时/DNS/连接失败/章节空 => dead
  */
 export async function probeDomain(
   domain: string,
@@ -64,6 +98,9 @@ export async function probeDomain(
     if (status >= 200 && status < 300) {
       const decoded = await decodeResponsePayload(response.data, tsSec);
       if (decoded && typeof decoded === "object" && !Array.isArray(decoded)) {
+        if (!(await probeChapterContent(baseUrl, timeoutMs))) {
+          return { baseUrl, outcome: { status: "dead", reason: "empty-chapter" } };
+        }
         return {
           baseUrl,
           outcome: { status: "ok", latencyMs },

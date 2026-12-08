@@ -49,7 +49,7 @@ import {
   pluginConfig,
   readLoginValues,
 } from "breeze-plugin-kit";
-import { createJmClient, isEndpointHttpFailure } from "./client";
+import { createInvalidPayloadError, createJmClient, isEndpointHttpFailure } from "./client";
 import { Config } from "./constants";
 import type { EndpointProbe, ImageProbe } from "./endpoint-pool";
 import {
@@ -117,36 +117,50 @@ async function fetchImageBytes({
 
 async function jmRequest(input: RequestPayload): Promise<any> {
   const { config, cacheEnabled } = await buildRequestConfig(input);
+  const validate = input.validate;
+  let requestConfig = config;
 
-  try {
-    const response = await jmClient.request(config);
-    return response.data;
-  } catch (err) {
-    const failedUrl = String(config.url || "");
-    const failedBase = await findApiBaseForUrl(failedUrl);
-    // 坏节点剔除走缓存池: 当前失败 base 出池, 首选顺延, 不再回头
-    if (failedBase && (isNetworkFailure(err) || isEndpointHttpFailure(err))) {
-      const pool = await getApiPool();
-      if (pool.length > 1) {
-        const next = await dropFailedApiBase(failedBase);
-        if (next) {
-          return retryWithApiBase(next.apiBaseUrl, config, failedBase, cacheEnabled);
+  for (;;) {
+    try {
+      const response = await jmClient.request(requestConfig);
+      if (validate && !validate(response.data)) {
+        throw createInvalidPayloadError();
+      }
+      return response.data;
+    } catch (err) {
+      const failedBase = await findApiBaseForUrl(String(requestConfig.url || ""));
+      // 坏节点剔除走缓存池: 当前失败 base 出池, 首选顺延, 不再回头
+      if (failedBase && (isNetworkFailure(err) || isEndpointHttpFailure(err))) {
+        const pool = await getApiPool();
+        if (pool.length > 1) {
+          const next = await dropFailedApiBase(failedBase);
+          if (next) {
+            requestConfig = {
+              ...requestConfig,
+              url: replaceApiBase(String(requestConfig.url || ""), failedBase, next.apiBaseUrl),
+            };
+            continue;
+          }
         }
       }
-    }
-    // 池里只剩一条 404/HTML 线路: 重探 host 配置再试一次, 修旧缓存/init 前写死坏线路
-    if (failedBase && isEndpointHttpFailure(err)) {
-      try {
-        await healEndpointPool();
-        const healedBase = await getApiBaseUrl();
-        if (healedBase && healedBase !== failedBase) {
-          return retryWithApiBase(healedBase, config, failedBase, cacheEnabled);
+      // 池里只剩一条 404/HTML/空载荷线路: 重探 host 配置再试一次, 修旧缓存/init 前写死坏线路
+      if (failedBase && isEndpointHttpFailure(err)) {
+        try {
+          await healEndpointPool();
+          const healedBase = await getApiBaseUrl();
+          if (healedBase && healedBase !== failedBase) {
+            requestConfig = {
+              ...requestConfig,
+              url: replaceApiBase(String(requestConfig.url || ""), failedBase, healedBase),
+            };
+            continue;
+          }
+        } catch (healErr) {
+          console.warn("[jm.request] endpoint heal failed", healErr);
         }
-      } catch (healErr) {
-        console.warn("[jm.request] endpoint heal failed", healErr);
       }
+      return handleRequestError(err, requestConfig, cacheEnabled);
     }
-    return handleRequestError(err, config, cacheEnabled);
   }
 }
 
@@ -160,25 +174,6 @@ async function findApiBaseForUrl(url: string): Promise<string> {
 
 function replaceApiBase(url: string, from: string, to: string): string {
   return from && url.startsWith(from) ? `${to}${url.slice(from.length)}` : url;
-}
-
-async function retryWithApiBase(
-  base: string,
-  config: BuiltRequest["config"],
-  from: string,
-  cacheEnabled: boolean,
-): Promise<any> {
-  const retryConfig = {
-    ...config,
-    url: replaceApiBase(String(config.url || ""), from, base),
-  };
-  try {
-    const response = await jmClient.request(retryConfig);
-    return response.data;
-  } catch (retryErr) {
-    // 重试失败走统一错误处理(缓存/友好错误), 不再递归 failover
-    return handleRequestError(retryErr, retryConfig, cacheEnabled);
-  }
 }
 
 let endpointHealPromise: Promise<void> | null = null;
@@ -1128,10 +1123,14 @@ async function applyOrderedPool(
   imagePool: string[],
   hostPool: string[],
 ): Promise<string> {
+  const fallbackPool = hostPool.map(normalizeBaseUrl).filter(Boolean);
+  // 全池探针失败(探针内容失效/网络抖动)时保留全部原始线路, 运行时仍可逐条换线
   const pool =
     ordered.length > 0
       ? ordered
-      : [normalizeBaseUrl(hostPool[0] ?? "") || Config.JM_FALLBACK_API_BASE];
+      : fallbackPool.length > 0
+        ? fallbackPool
+        : [Config.JM_FALLBACK_API_BASE];
   const apiBaseUrl = pool[0]!;
   const image = imagePool[0] ?? Config.JM_FALLBACK_IMAGE_BASE;
   await setRuntimeEndpointCache({
@@ -3024,6 +3023,12 @@ async function getWeekFilterBundle(): Promise<FilterBundleContract> {
   };
 }
 
+function hasChapterImages(data: unknown): boolean {
+  if (!data || typeof data !== "object" || !("images" in data)) return false;
+  const { images } = data;
+  return Array.isArray(images) && images.length > 0;
+}
+
 async function getChapter(payload: ChapterPayload = {}): Promise<ChapterContentContract> {
   console.debug(payload);
   const chapterId = String(payload.chapterId ?? "").trim();
@@ -3032,6 +3037,7 @@ async function getChapter(payload: ChapterPayload = {}): Promise<ChapterContentC
   }
 
   const path = `${await getApiBaseUrl()}/chapter`;
+  // 有的线路 /chapter 返回 200+code200 但 images 为空(降级响应), 必须换线而不是当成功
   const response = (await jmRequest({
     path,
     method: "GET",
@@ -3040,6 +3046,7 @@ async function getChapter(payload: ChapterPayload = {}): Promise<ChapterContentC
       id: chapterId,
     },
     cache: true,
+    validate: hasChapterImages,
   })) as Record<string, any>;
 
   const images = Array.isArray(response.images) ? response.images : [];
